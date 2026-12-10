@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111622">
+  <title>Тренажёр по UNIX</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="questions.js"></script>
+  <script defer src="quiz.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="brand-mark" aria-hidden="true">&gt;_</span>
+      <span>Архитектура ОС <strong>UNIX</strong></span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <header class="page-heading">
+      <h1>Тренажёр по UNIX</h1>
+      <p>Два экзаменационных теста · по 112 вопросов</p>
+    </header>
+
+    <nav class="variants" aria-label="Экзаменационные варианты" id="variants">
+      <button class="variant" type="button" data-variant="0" aria-pressed="true">
+        <strong>Тест 1</strong>
+        <span class="variant-file">тест.pdf</span>
+        <span class="variant-progress" id="variant-progress-0"></span>
+      </button>
+      <button class="variant" type="button" data-variant="1" aria-pressed="false">
+        <strong>Тест 2</strong>
+        <span class="variant-file">тест2.pdf</span>
+        <span class="variant-progress" id="variant-progress-1"></span>
+      </button>
+    </nav>
+
+    <noscript><p class="panel noscript">Для прохождения тестов включите JavaScript в браузере.</p></noscript>
+    <p id="storage-warning" class="storage-warning" role="status" hidden>
+      Браузер ограничил сохранение. Прогресс доступен, пока эта вкладка открыта.
+    </p>
+
+    <div class="layout" id="quiz" hidden>
+      <div class="main-column">
+        <section class="panel results" id="results" aria-labelledby="results-title" hidden>
+          <div class="results-heading">
+            <h2 id="results-title" tabindex="-1">Результат теста</h2>
+            <strong id="score"></strong>
+          </div>
+          <p id="score-details"></p>
+          <div class="results-actions">
+            <button type="button" class="button secondary" id="review">К первой ошибке</button>
+            <button type="button" class="button secondary" id="resume">Продолжить решение</button>
+          </div>
+        </section>
+
+        <section class="panel question-panel" aria-labelledby="question-title">
+          <div class="question-header">
+            <span class="question-number" id="question-number"></span>
+            <span class="question-status" id="question-status"></span>
+          </div>
+          <h2 id="question-title" tabindex="-1"></h2>
+          <form id="answer-form">
+            <p class="choice-hint" id="choice-hint">Отметьте все подходящие варианты.</p>
+            <fieldset id="choices" aria-labelledby="question-title" aria-describedby="choice-hint"></fieldset>
+          </form>
+          <section class="feedback" id="feedback" aria-live="polite" hidden>
+            <h3 id="feedback-title" tabindex="-1"></h3>
+            <p id="explanation"></p>
+            <p class="key-note" id="key-note" hidden></p>
+          </section>
+          <div class="question-actions">
+            <button type="button" class="button secondary" id="previous">Назад</button>
+            <button type="button" class="button primary" id="check">Проверить ответ</button>
+            <button type="button" class="button secondary" id="next">Далее</button>
+          </div>
+        </section>
+      </div>
+
+      <aside class="panel sidebar" aria-label="Прогресс и навигация">
+        <div class="sidebar-summary">
+          <label for="progress">Отвечено</label>
+          <span id="progress-count"></span>
+        </div>
+        <progress id="progress" value="0" max="112"></progress>
+
+        <details id="question-navigation" open>
+          <summary>Все вопросы</summary>
+          <nav class="question-grid" aria-label="Перейти к вопросу" id="question-grid"></nav>
+        </details>
+
+        <div class="sidebar-actions">
+          <button type="button" class="button primary" id="finish">Проверить весь тест</button>
+          <button type="button" class="button quiet" id="reset">Начать заново</button>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="footer">
+      <details>
+        <summary>Как оцениваются ответы</summary>
+        <p>Вопрос приносит один балл, если отмечены все правильные варианты и только они. Для спорных заданий в разборе указан ключ, принятый в тренажёре, и пояснение.</p>
+      </details>
+      <a href="../Вопросы%20и%20ответы%20UNIX.tex">Сборник ответов (.tex)</a>
+    </footer>
+  </main>
+  <dialog id="reset-dialog">
+    <form method="dialog">
+      <h2>Начать тест заново?</h2>
+      <p>Ответы текущего теста будут удалены.</p>
+      <div class="dialog-actions">
+        <button class="button secondary" value="cancel" autofocus>Отмена</button>
+        <button class="button danger" value="reset">Сбросить ответы</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
