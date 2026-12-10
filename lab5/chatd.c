@@ -17,16 +17,23 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { MAX_CLIENTS = 64, NICK_LIMIT = 20, LINE_LIMIT = 1024, OUTPUT_LIMIT = 32768 };
+enum {
+    MAX_CLIENTS = 64,
+    NICK_LIMIT = 20,
+    LINE_LIMIT = 1024,
+    OUTPUT_LIMIT = 32768,
+    MESSAGE_SIZE = LINE_LIMIT + NICK_LIMIT + sizeof("[YYYY-MM-DD HH:MM:SS] FROM : \n")
+};
 
 /* Состояние одного подключения между проходами цикла событий. */
 struct client {
-    int fd; /* -1 обозначает свободную ячейку массива. */
+    int fd; /* файловый дескриптор */
     bool finishing; /* Прекратить чтение и дождаться опустошения выходной очереди. */
     bool dropped; /* Закрыть сокет при очистке, даже если в очереди есть данные. */
-    char nick[NICK_LIMIT + 1]; /* Пустая строка до регистрации. */
+    char nick[NICK_LIMIT + 1]; /* Пустая строка до регистрации и после уведомления об уходе. */
     char input[LINE_LIMIT + 2]; /* Место для содержимого строки, возможного CR и '\0'. */
     size_t input_size;
     /* Неотправленные байты лежат в диапазоне [output_start, output_end). */
@@ -129,7 +136,6 @@ static void detach(void) {
 
 /* Добавляет O_NONBLOCK с сохранением остальных флагов состояния сокета. */
 static int set_nonblocking(int fd) {
-    /* F_GETFL читает текущее состояние. При ошибке F_SETFL уже не вызывается. */
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
@@ -174,11 +180,20 @@ static bool online(const struct client *client) {
     return client->fd >= 0 && !client->finishing && !client->dropped && client->nick[0];
 }
 
-/* Ищет активного участника по точному совпадению ника или возвращает NULL. */
+/* Добавляет готовую строку в отдельную очередь каждого активного участника. */
+static void queue_all(const char *text) {
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        if (online(&clients[i])) {
+            queue_text(&clients[i], text);
+        }
+    }
+}
+
+/* Ищет соединение, за которым закреплён ник до оповещения об уходе. */
 static struct client *find_nick(const char *nick) {
     /* strcmp() возвращает 0 при совпадении с учётом регистра. */
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
-        if (online(&clients[i]) && strcmp(nick, clients[i].nick) == 0) {
+        if (clients[i].fd >= 0 && strcmp(nick, clients[i].nick) == 0) {
             return &clients[i];
         }
     }
@@ -194,22 +209,29 @@ static bool valid_nick(const char *nick) {
     return length > 0 && length <= NICK_LIMIT && strspn(nick, allowed) == length;
 }
 
-/* Один раз назначает соединению свободный ник и ставит ответ в очередь. */
-static void register_nick(struct client *client, const char *nick) {
-    /* Сначала проверяем состояние соединения, затем формат ника и его доступность. */
-    if (client->nick[0]) {
-        queue_text(client, "ERR nickname already set\n");
-    } else if (!valid_nick(nick)) {
+/* Проверяет новый ник и сохраняет его в состоянии того же соединения. */
+static void set_nick(struct client *client, const char *nick) {
+    if (!valid_nick(nick)) {
         queue_text(client, "ERR use 1-20 characters from A-Z, a-z, 0-9, _ or -\n");
-    } else if (find_nick(nick)) {
-        queue_text(client, "ERR nickname in use\n");
-    } else {
-        /* valid_nick() уже проверила длину, поэтому ник и '\0' помещаются в массив. */
-        strcpy(client->nick, nick);
-        char reply[NICK_LIMIT + 16];
-        snprintf(reply, sizeof(reply), "OK welcome %s\n", nick);
-        queue_text(client, reply);
+        return;
     }
+
+    struct client *owner = find_nick(nick);
+    if (owner == client) {
+        queue_text(client, "OK nickname unchanged\n");
+        return;
+    }
+    if (owner != NULL) {
+        queue_text(client, "ERR nickname in use\n");
+        return;
+    }
+
+    /* valid_nick() уже проверила длину, поэтому ник и '\0' помещаются в массив. */
+    const char *prefix = client->nick[0] ? "OK nickname changed to" : "OK welcome";
+    strcpy(client->nick, nick);
+    char reply[NICK_LIMIT + sizeof("OK nickname changed to \n")];
+    snprintf(reply, sizeof(reply), "%s %s\n", prefix, nick);
+    queue_text(client, reply);
 }
 
 /* Собирает ответ WHO из ников активных участников в порядке ячеек массива. */
@@ -232,6 +254,19 @@ static void list_clients(struct client *client) {
     queue_text(client, reply);
 }
 
+/* Форматирует сообщение с локальным временем сервера на момент обработки команды. */
+static void format_message(char *message, size_t capacity, const char *kind,
+                           const struct client *sender, const char *text) {
+    char timestamp[sizeof("YYYY-MM-DD HH:MM:SS")];
+    time_t now = time(NULL);
+    struct tm local_time;
+    if (now == (time_t)-1 || localtime_r(&now, &local_time) == NULL ||
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &local_time) == 0) {
+        strcpy(timestamp, "time unavailable");
+    }
+    snprintf(message, capacity, "[%s] %s %s: %s\n", timestamp, kind, sender->nick, text);
+}
+
 /* Разбирает аргументы /msg, ищет адресата и ставит личное сообщение в его очередь. */
 static void send_private(struct client *sender, char *args) {
     /* args указывает на часть строки после команды /msg и первого пробела. */
@@ -244,14 +279,14 @@ static void send_private(struct client *sender, char *args) {
     /* Заменяем первый пробел на '\0', разделяя ник и текст в одном буфере. */
     *text++ = '\0';
     struct client *recipient = find_nick(args);
-    if (recipient == NULL) {
+    if (recipient == NULL || !online(recipient)) {
         queue_text(sender, "ERR no such participant\n");
         return;
     }
 
     /* Имя отправителя берётся из состояния соединения. Пользователь вводит адресата и текст. */
-    char message[LINE_LIMIT + NICK_LIMIT + 16];
-    snprintf(message, sizeof(message), "FROM %s: %s\n", sender->nick, text);
+    char message[MESSAGE_SIZE];
+    format_message(message, sizeof(message), "FROM", sender, text);
     if (queue_text(recipient, message)) {
         /* Подтверждение относится к постановке в очередь адресата. */
         queue_text(sender, "OK private message queued\n");
@@ -263,14 +298,9 @@ static void send_private(struct client *sender, char *args) {
 /* Ставит копию общего сообщения в очередь каждого активного участника, включая автора. */
 static void broadcast(const struct client *sender, const char *text) {
     /* Формируем строку один раз. У каждого получателя своя копия и своя позиция отправки. */
-    char message[LINE_LIMIT + NICK_LIMIT + 16];
-    snprintf(message, sizeof(message), "ALL %s: %s\n", sender->nick, text);
-    for (size_t i = 0; i < MAX_CLIENTS; i++) {
-        if (online(&clients[i])) {
-            /* Переполнение очереди одного участника учитывается в его ячейке. */
-            queue_text(&clients[i], message);
-        }
-    }
+    char message[MESSAGE_SIZE];
+    format_message(message, sizeof(message), "ALL", sender, text);
+    queue_all(message);
 }
 
 /* Проверяет законченную строку и выбирает обработчик команды или рассылку. */
@@ -296,7 +326,7 @@ static void handle_line(struct client *client) {
         client->finishing = true;
     } else if (strncmp(line, "/nick ", 6) == 0) {
         /* Смещение 6 пропускает команду /nick вместе с разделителем. */
-        register_nick(client, line + 6);
+        set_nick(client, line + 6);
     } else if (!client->nick[0]) {
         queue_text(client, "ERR register with /nick NAME\n");
     } else if (strcmp(line, "/who") == 0) {
@@ -304,8 +334,16 @@ static void handle_line(struct client *client) {
     } else if (strncmp(line, "/msg ", 5) == 0) {
         /* Смещение 5 оставляет обработчику имя получателя и текст сообщения. */
         send_private(client, line + 5);
+    } else if (strncmp(line, "/all", 4) == 0 && (line[4] == ' ' || line[4] == '\0')) {
+        const char *text = line + 4;
+        text += strspn(text, " \t");
+        if (*text == '\0') {
+            queue_text(client, "ERR usage: /all TEXT\n");
+        } else {
+            broadcast(client, text);
+        }
     } else if (line[0] == '/') {
-        queue_text(client, "ERR unknown command (use /who, /msg NAME TEXT or /quit)\n");
+        queue_text(client, "ERR unknown command (use /nick NAME, /who, /all TEXT, /msg NAME TEXT or /quit)\n");
     } else {
         broadcast(client, line);
     }
@@ -386,9 +424,8 @@ static void write_client(struct client *client) {
     }
 }
 
-/* Принимает одно подключение, инициализирует свободную ячейку и ставит приветствие в очередь. */
+/* Принимает одно подключение */
 static void accept_client(int listener) {
-    /* Адрес клиента не нужен. accept() возвращает отдельный fd для чтения и записи. */
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) {
         if (errno != EINTR && !would_block()) {
@@ -396,7 +433,6 @@ static void accept_client(int listener) {
         }
         return;
     }
-    /* select() требует допустимого номера fd. Клиенту отдельно задаём O_NONBLOCK. */
     if (fd >= FD_SETSIZE || set_nonblocking(fd) < 0) {
         syslog(LOG_WARNING, "reject client fd %d: %s", fd,
                fd >= FD_SETSIZE ? "descriptor exceeds select limit" : strerror(errno));
@@ -407,7 +443,6 @@ static void accept_client(int listener) {
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
         struct client *client = &clients[i];
         if (client->fd < 0) {
-            /* Сбрасываем состояние прежнего соединения. Длины определяют, какие байты буферов заняты. */
             client->fd = fd;
             client->finishing = false;
             client->dropped = false;
@@ -419,9 +454,36 @@ static void accept_client(int listener) {
             return;
         }
     }
-    /* У этого сокета нет ячейки в clients[], поэтому он не попадёт в цикл событий. */
     syslog(LOG_WARNING, "reject client: limit of %d connections reached", MAX_CLIENTS);
     close(fd);
+}
+
+/* Оповещает участников об уходе и закрывает сокеты, готовые к освобождению. */
+static void cleanup_clients(void) {
+    bool announced;
+    do {
+        announced = false;
+        for (size_t i = 0; i < MAX_CLIENTS; i++) {
+            struct client *client = &clients[i];
+            if (client->fd < 0 || (!client->dropped && !client->finishing)) {
+                continue;
+            }
+            if (client->nick[0]) {
+                char notice[NICK_LIMIT + sizeof("LEFT \n")];
+                snprintf(notice, sizeof(notice), "LEFT %s\n", client->nick);
+                /* Очищаем ник, чтобы оповестить об уходе только один раз. */
+                client->nick[0] = '\0';
+                queue_all(notice);
+                announced = true;
+            }
+            /* После /quit ждём пустой очереди. При dropped остаток отбрасывается. */
+            if (client->dropped || client->output_start == client->output_end) {
+                close(client->fd);
+                client->fd = -1;
+            }
+        }
+        /* Оповещение могло переполнить очередь клиента из уже просмотренной ячейки. */
+    } while (announced);
 }
 
 /* Обслуживает все сокеты в одном цикле событий и закрывает клиентские сокеты при выходе. */
@@ -461,7 +523,6 @@ static int serve(int listener) {
 
         /* Тайм-аут даёт снова проверить stopping, если сигнал пришёл перед select(). */
         struct timeval timeout = {.tv_sec = 1};
-        /* Первый аргумент select() равен максимальному наблюдаемому fd плюс один. */
         int ready = select(max_fd + 1, &readers, &writers, NULL, &timeout);
         if (ready < 0 && errno != EINTR) {
             syslog(LOG_ERR, "select: %s", strerror(errno));
@@ -481,22 +542,13 @@ static int serve(int listener) {
             if (FD_ISSET(client->fd, &writers)) {
                 write_client(client);
             }
-            /* Ошибка записи могла пометить клиента на отключение прямо в этом проходе. */
             if (!client->dropped && FD_ISSET(client->fd, &readers)) {
                 read_client(client);
             }
         }
 
         /* Рассылка могла пометить на отключение клиента, которого уже обработали. */
-        for (size_t i = 0; i < MAX_CLIENTS; i++) {
-            struct client *client = &clients[i];
-            /* После /quit ждём пустой очереди. При dropped остаток отбрасывается. */
-            bool drained = client->output_start == client->output_end;
-            if (client->fd >= 0 && (client->dropped || (client->finishing && drained))) {
-                close(client->fd);
-                client->fd = -1;
-            }
-        }
+        cleanup_clients();
         if (FD_ISSET(listener, &readers)) {
             /* Принимаем после очистки, чтобы можно было сразу занять освобождённую ячейку. */
             accept_client(listener);
@@ -552,7 +604,6 @@ int main(int argc, char **argv) {
     }
     /* Открываем порт до ухода в фон, чтобы сообщить оболочке об ошибке запуска. */
     int reuse_address = 1;
-    /* Условия с || проверяются по порядку. После первой ошибки настройки прерываются. */
     if (listener < 0 || listener >= FD_SETSIZE || set_nonblocking(listener) < 0 ||
         setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)) < 0 ||
         bind(listener, (struct sockaddr *)&local, sizeof(local)) < 0 ||
@@ -565,12 +616,10 @@ int main(int argc, char **argv) {
         syslog(LOG_ERR, "sigaction: %s", strerror(errno));
         return EXIT_FAILURE;
     }
-    /* С -f сервер остаётся работать в текущем терминале. */
     if (!foreground) {
         detach();
     }
 
-    /* serve() владеет клиентскими сокетами. Слушающий сокет закрывает main(). */
     syslog(LOG_INFO, "listening on %s:%ld", address, port);
     int status = serve(listener);
     close(listener);
